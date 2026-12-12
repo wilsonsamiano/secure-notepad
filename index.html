@@ -2863,10 +2863,11 @@ async function regenCode(){
   const newCode=genCode(), newKey=await deriveKey(newCode), oldKey=KEY;
   stopSync();
   for(const store of Object.values(KIND_STORE)){
-    const recs=await idbAll(DB,store);
-    for(const r of recs){
-      if(r.deleted) continue;
+    // One record at a time, so stores of photos and file parts are never all held in memory.
+    for(const m of await idbMeta(DB,store)){
+      if(m.deleted) continue;
       try{
+        const r=await idbGet(DB,store,m.id); if(!r||r.deleted) continue;
         const p=store==='chunks'?await encBytes(newKey,await decBytes(oldKey,r)):await encJSON(newKey,await decJSON(oldKey,r));
         await idbPut(DB,store,Object.assign({},r,{iv:p.iv,data:p.data}));
       }catch(e){}

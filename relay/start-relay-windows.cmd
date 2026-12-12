@@ -48,6 +48,6 @@ echo  Keep this window open. Closing it stops the relay.
 echo  To stop the public address later: tailscale funnel --bg off
 echo ================================================================
 echo.
-set RELAY_NAME=elitebook
+if not defined RELAY_NAME set "RELAY_NAME=%COMPUTERNAME%"
 node server.js
 pause
