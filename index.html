@@ -501,7 +501,7 @@ input,select{font:inherit;color:var(--text)}
 
       <div class="set-section">
         <h3>🛰 Relays</h3>
-        <p>Relays hold the <b>encrypted</b> notes, chat and calendar so a device that was offline still gets them. They cannot read anything. Run one on each Umbrel and add its Tailscale address here once — every device on this code picks it up.</p>
+        <p>Relays hold the <b>encrypted</b> notes, chat and calendar so a device that was offline still gets them. They cannot read anything. MavPad comes with two relays built in, so a new device needs only the sync code. You can add your own here; the list syncs to every device on this code.</p>
         <p id="net-main"></p>
         <div id="relay-list"></div>
         <div class="row"><input id="relay-url" class="txt" placeholder="umbrel.your-tailnet.ts.net" autocomplete="off" spellcheck="false"><input id="relay-name" class="txt short" placeholder="Name" maxlength="40" autocomplete="off"><button class="btn small" id="relay-add">Add relay</button></div>
@@ -1483,10 +1483,31 @@ setInterval(()=>{
 
 /* --- network config (synced, encrypted): relays + roles --- */
 let NET={relays:[],roles:{},names:{},updatedAt:0};
+/* Built-in relays: a new device needs only the sync code. They are used while
+   this code's relay list is empty; adding your own relays replaces them.
+   (Tests and private setups can override them with localStorage
+   'mavpad.defaultRelays' = JSON list of {url,name,role}.) */
+const BUILTIN_RELAYS=[
+  {url:'wss://dell-umbrel.tail043052.ts.net',name:'dell',role:'main'},
+  {url:'wss://surface-umbrel.tail043052.ts.net',name:'surface',role:'backup'}
+];
+function defaultRelays(){
+  try{ const o=JSON.parse(localStorage.getItem('mavpad.defaultRelays')||'null'); if(Array.isArray(o)) return o; }catch(e){}
+  return BUILTIN_RELAYS;
+}
+function applyDefaultRelays(){
+  if(NET.relays.length) return;
+  for(const r of defaultRelays()){
+    const url=normRelayUrl(r.url); if(!url) continue;
+    NET.relays.push({url,name:r.name||url.replace(/^wss?:\/\//,'').split('.')[0]});
+    if(!NET.roles[relayEnt(url)]) NET.roles[relayEnt(url)]=r.role||'backup';
+  }
+}
 async function loadNet(){
   const r=(await idbAll(DB,'config')).find(x=>x.id==='net');
   NET={relays:[],roles:{},names:{},updatedAt:0};
   if(r&&!r.deleted){ try{ const d=await decJSON(KEY,r); NET=Object.assign(NET,d,{updatedAt:r.updatedAt}); }catch(e){} }
+  applyDefaultRelays();
 }
 async function saveNet(){
   NET.updatedAt=Math.max(Date.now(),(NET.updatedAt||0)+1);
@@ -2211,7 +2232,7 @@ function renderNet(){
     ? 'Main relay: '+mainTxt+(act?(act.role==='main'?' — serving now.':' — not connected to this device; backup '+entLabel(act.ent)+' is serving.'):' — not reachable from this device right now.')
     : 'No main relay set yet. Add your Umbrel relays below, or set a device as main relay.';
   box.innerHTML='';
-  if(!NET.relays.length){ const p=document.createElement('p'); p.textContent='No relays added. Devices can still sync directly while both are online.'; box.appendChild(p); }
+  if(!NET.relays.length){ const p=document.createElement('p'); p.textContent='No relays. Devices still sync directly while both are online.'; box.appendChild(p); }
   for(const r of NET.relays){
     const ent=relayEnt(r.url), st=relayState.get(r.url), status=st?st.status:'off';
     const row=document.createElement('div'); row.className='relay-row';

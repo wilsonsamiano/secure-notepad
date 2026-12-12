@@ -2,7 +2,8 @@
 # Settings come from a .env file next to this one (install-umbrel.sh writes it):
 #   RELAY_NAME=umbrel-1
 #   PEERS=wss://umbrel-2.your-tailnet.ts.net   (the OTHER Umbrel's relay; empty if there is only one)
-#   PEER_SECRET=                               (optional; same value on both Umbrels)
+#   PEER_SECRET=                               (same value on both Umbrels; required when PUBLIC=yes)
+#   PUBLIC=yes                                 (reachable from the internet through Tailscale Funnel)
 services:
   mavpad-relay:
     build: .
@@ -14,5 +15,7 @@ services:
       RELAY_NAME: "${RELAY_NAME:-umbrel-1}"
       PEERS: "${PEERS:-}"
       PEER_SECRET: "${PEER_SECRET:-}"
+      PUBLIC: "${PUBLIC:-no}"                  # yes = reachable from the internet (Funnel): limits on, relay links need PEER_SECRET
+      MAX_TOTAL_GB: "${MAX_TOTAL_GB:-20}"
     volumes:
       - ./data:/data

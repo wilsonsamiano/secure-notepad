@@ -63,12 +63,12 @@ async function startPeerServer() {
 
 /* ---------- relays ---------- */
 class Relay {
-  constructor(name, port, dataDir) { this.name = name; this.port = port; this.dataDir = dataDir; this.peers = []; this.proc = null; this.out = ''; }
+  constructor(name, port, dataDir, extraEnv = {}) { this.name = name; this.port = port; this.dataDir = dataDir; this.extraEnv = extraEnv; this.peers = []; this.proc = null; this.out = ''; }
   get url() { return `ws://127.0.0.1:${this.port}`; }
   async start() {
     if (this.proc) return;
     const proc = spawn(process.execPath, [path.join(ROOT, 'relay', 'server.js')], {
-      env: Object.assign({}, process.env, { PORT: String(this.port), RELAY_NAME: this.name, DATA_DIR: this.dataDir, PEERS: this.peers.join(','), PEER_SECRET: 'test-secret' }),
+      env: Object.assign({}, process.env, { PORT: String(this.port), RELAY_NAME: this.name, DATA_DIR: this.dataDir, PEERS: this.peers.join(','), PEER_SECRET: 'test-secret' }, this.extraEnv),
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     this.proc = proc;
@@ -99,9 +99,9 @@ class Relay {
     });
   }
 }
-async function startRelays(n, tmp) {
+async function startRelays(n, tmp, extraEnv) {
   const relays = [];
-  for (let i = 0; i < n; i++) relays.push(new Relay('relay-' + (i + 1), await freePort(), path.join(tmp, 'relay-' + (i + 1))));
+  for (let i = 0; i < n; i++) relays.push(new Relay('relay-' + (i + 1), await freePort(), path.join(tmp, 'relay-' + (i + 1)), extraEnv));
   for (const r of relays) r.peers = relays.filter(x => x !== r).map(x => x.url);
   for (const r of relays) await r.start();
   return relays;
@@ -159,20 +159,21 @@ class Device {
  * mesh: true  -> device mesh on, using the local PeerJS server
  *       false -> device finder points at a closed port, so only relays carry data
  */
-async function newDevice(browser, env, { name, code, mesh = false } = {}) {
+async function newDevice(browser, env, { name, code, mesh = false, defaultRelays = [] } = {}) {
   const ctx = await browser.newContext({ serviceWorkers: 'block' });
   const peerServer = mesh
     ? { host: '127.0.0.1', port: env.peer.port, path: '/mavpad', secure: false, config: { iceServers: [] } }
     : { host: '127.0.0.1', port: env.deadPort, path: '/mavpad', secure: false, config: { iceServers: [] } };
-  await ctx.addInitScript(([code, name, peerServer]) => {
+  await ctx.addInitScript(([code, name, peerServer, defaultRelays]) => {
     if (!localStorage.getItem('mavpad.code')) {
       localStorage.setItem('mavpad.code', code);
       localStorage.setItem('mavpad.name', name);
     }
     localStorage.setItem('mavpad.peerServer', JSON.stringify(peerServer));
+    localStorage.setItem('mavpad.defaultRelays', JSON.stringify(defaultRelays));   // never dial the real built-in relays
     window.prompt = () => null;         // never block on a dialog
     window.confirm = () => true;
-  }, [code, name, peerServer]);
+  }, [code, name, peerServer, defaultRelays]);
   // PeerJS comes from a CDN in the app; serve the same version locally. No GitHub update check.
   await ctx.route('https://cdn.jsdelivr.net/npm/peerjs@*/dist/peerjs.min.js', r => r.fulfill({ path: PEERJS_JS, contentType: 'text/javascript' }));
   await ctx.route('https://api.github.com/**', r => r.fulfill({ status: 200, contentType: 'application/json', body: '[]' }));
@@ -185,12 +186,12 @@ async function newDevice(browser, env, { name, code, mesh = false } = {}) {
   return dev;
 }
 
-async function setupEnv({ relays = 2 } = {}) {
+async function setupEnv({ relays = 2, relayEnv = {} } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mavpad-sync-'));
   const app = await startStatic();
   const peer = await startPeerServer();
   const deadPort = await freePort();
-  const rs = await startRelays(relays, tmp);
+  const rs = await startRelays(relays, tmp, relayEnv);
   const code = newCode();
   const env = { tmp, app, peer, deadPort, relays: rs, code, room: relayRoom(code), devices: [] };
   env.device = async (browser, opts) => { const d = await newDevice(browser, env, Object.assign({ code }, opts)); env.devices.push(d); return d; };
