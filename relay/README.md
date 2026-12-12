@@ -22,46 +22,35 @@ It does see record ids, kinds (note/chat/event…), timestamps and sizes.
 
 Keep the window open; closing it stops the relay. The relay only stores ciphertext.
 
-## Run it on an Umbrel
+## Run it on two Umbrels (main + backup)
 
-SSH into the Umbrel (`ssh umbrel@umbrel.local`), copy this `relay/` folder over, then:
+Install the **Tailscale** app on each Umbrel and sign in. In the Tailscale admin console
+(DNS page), turn on MagicDNS and HTTPS certificates once. Then open the Umbrel terminal
+(Settings > Advanced settings > Terminal > umbrelOS).
 
-```bash
-cd relay
-```
-
-Edit `docker-compose.yml`: set `RELAY_NAME` (for example `umbrel-1`), and set `PEERS` to the
-**other** Umbrel's relay address. Then start it:
+On the **main** Umbrel:
 
 ```bash
-sudo docker compose up -d --build
+curl -fsSL https://raw.githubusercontent.com/wilsonsamiano/secure-notepad/main/relay/install-umbrel.sh | RELAY_NAME=main PUBLIC=no bash
 ```
 
-Do the same on the second Umbrel, with `RELAY_NAME: umbrel-2` and `PEERS` pointing back at the first one.
-
-## Publish it on your tailnet (HTTPS)
-
-MavPad is served over https, so browsers only allow `wss://` relays. Tailscale Serve
-gives the relay a real certificate on your tailnet name. Turn on MagicDNS and HTTPS
-certificates in the Tailscale admin console (DNS page) once. Then, on each Umbrel:
+It prints this relay's address, for example `umbrel.your-tailnet.ts.net`. On the **backup**
+Umbrel, run the same command with that address as its peer:
 
 ```bash
-sudo docker ps --format '{{.Names}}' | grep -i tailscale
+curl -fsSL https://raw.githubusercontent.com/wilsonsamiano/secure-notepad/main/relay/install-umbrel.sh | RELAY_NAME=backup PEERS=umbrel.your-tailnet.ts.net PUBLIC=no bash
 ```
 
-```bash
-sudo docker exec -it <that-container-name> tailscale serve --bg --https=443 http://127.0.0.1:8787
-```
+One link is enough: the backup dials the main relay, copies in both directions, and keeps
+redialling when either side restarts. `PUBLIC=no` keeps the relays on your tailnet
+(Tailscale Serve); leave it out to publish them with Tailscale Funnel instead. Re-running
+the command updates the relay and keeps its data and saved settings. Check either relay
+with `https://<its address>/`: `peers` should be 1 on both.
 
-(The Umbrel Tailscale app uses host networking, so `127.0.0.1:8787` is the relay.
-If Tailscale is installed directly on the host instead, run `sudo tailscale serve --bg --https=443 http://127.0.0.1:8787`.)
-
-To let devices that are **not** on your tailnet reach it (for example a teammate without the
-Tailscale app), use `tailscale funnel --bg 8787` instead of `tailscale serve`: it publishes the same
-HTTPS address on the public internet. The relay only holds ciphertext.
-
-Check it from a device on the tailnet: `https://umbrel-1.<your-tailnet>.ts.net/`
-should return `{"app":"mavpad-relay",...}`.
+To do it by hand instead: copy this folder over, write a `.env` with `RELAY_NAME` and `PEERS`,
+run `sudo docker compose up -d --build`, then `tailscale serve --bg 8787` inside the Tailscale
+app's container (`sudo docker ps | grep -i tailscale`). If `PEERS` is a `*.ts.net` name, add it
+under `extra_hosts` with its `100.x` address, because the container cannot use MagicDNS.
 
 ## Add it in MavPad
 
@@ -77,7 +66,7 @@ network the first time. Allow it.
 |---|---|---|
 | `PORT` | 8787 | listen port |
 | `RELAY_NAME` | hostname | shown in logs and status |
-| `PEERS` | (none) | comma-separated `wss://` URLs of the other relay(s) |
+| `PEERS` | (none) | comma-separated `wss://` URLs of the other relay(s); one side is enough |
 | `PEER_SECRET` | (none) | if set, other relays must send the same secret to copy rooms. Set the same value on both. |
 | `DATA_DIR` | `./data` | where ciphertext is stored |
 
