@@ -27,4 +27,6 @@ npx playwright install chromium   # first time only
 npm test
 ```
 
+Admin rights are tested in `admins.spec.js` (test 10): once a device is owner, only the owner and the admins it picks can change relays and relay roles; forged or unsigned changes from other devices are ignored by every device; only the owner adds and removes admins; a device that joins later learns the owner.
+
 CI runs the same thing on every push and pull request (`.github/workflows/sync-tests.yml`).
