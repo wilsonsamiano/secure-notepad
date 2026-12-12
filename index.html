@@ -501,7 +501,7 @@ input,select{font:inherit;color:var(--text)}
 
       <div class="set-section">
         <h3>🛰 Relays</h3>
-        <p>Relays hold the <b>encrypted</b> notes, chat and calendar so a device that was offline still gets them. They cannot read anything. Run one on each Umbrel and add its Tailscale address here once — every device on this code picks it up.</p>
+        <p>Relays hold the <b>encrypted</b> notes, chat and calendar so a device that was offline still gets them. They cannot read anything. MavPad comes with two relays built in, so a new device needs only the sync code. You can add your own here; the list syncs to every device on this code.</p>
         <p id="net-main"></p>
         <div id="relay-list"></div>
         <div class="row"><input id="relay-url" class="txt" placeholder="umbrel.your-tailnet.ts.net" autocomplete="off" spellcheck="false"><input id="relay-name" class="txt short" placeholder="Name" maxlength="40" autocomplete="off"><button class="btn small" id="relay-add">Add relay</button></div>
@@ -805,31 +805,44 @@ async function putNoteRec(n){
   await idbPut(DB,'notes',{id:n.id, topicId:n.topicId, iv:pack.iv, data:pack.data, updatedAt:n.updatedAt, deleted:!!n.deleted});
 }
 async function loadAll(){
-  topics.clear(); notes.clear(); passwords.clear();
+  /* Decrypt into fresh maps first and swap them in at the end: an ingest that
+     reloads while the user types (or a render mid-way) never sees a half-empty list. */
+  const T=new Map(), N=new Map(), P=new Map(), seen={t:new Set(),n:new Set(),p:new Set()};
   for(const r of await idbAll(DB,'topics')){
+    seen.t.add(r.id);
     if(r.deleted) continue;
-    try{ const d=await decJSON(KEY,r); topics.set(r.id,{id:r.id,name:d.name,shareCode:d.shareCode||null,collapsed:!!r.collapsed,createdAt:r.createdAt||r.updatedAt,updatedAt:r.updatedAt,deleted:false}); }
+    try{ const d=await decJSON(KEY,r); T.set(r.id,{id:r.id,name:d.name,shareCode:d.shareCode||null,collapsed:!!r.collapsed,createdAt:r.createdAt||r.updatedAt,updatedAt:r.updatedAt,deleted:false}); }
     catch(e){ /* undecryptable record — skip */ }
   }
   for(const r of await idbAll(DB,'notes')){
+    seen.n.add(r.id);
     if(r.deleted) continue;
     try{
-      const t=topics.get(r.topicId);
+      const t=T.get(r.topicId);
       const k=t&&t.shareCode?await deriveShareKey(t.shareCode):KEY;
       const d=await decJSON(k,r);
-      notes.set(r.id,{id:r.id,topicId:r.topicId,title:d.title||'',html:d.html||'',updatedAt:r.updatedAt,deleted:false});
+      N.set(r.id,{id:r.id,topicId:r.topicId,title:d.title||'',html:d.html||'',updatedAt:r.updatedAt,deleted:false});
     }
     catch(e){}
   }
   if(DB.objectStoreNames.contains('passwords')){
     for(const r of await idbAll(DB,'passwords')){
+      seen.p.add(r.id);
       if(r.deleted) continue;
       try{
         const d=await decJSON(KEY,r);
-        passwords.set(r.id,{id:r.id,title:d.title||'',url:d.url||'',username:d.username||'',password:d.password||'',notes:d.notes||'',otp:d.otp||'',updatedAt:r.updatedAt,deleted:false});
+        P.set(r.id,{id:r.id,title:d.title||'',url:d.url||'',username:d.username||'',password:d.password||'',notes:d.notes||'',otp:d.otp||'',updatedAt:r.updatedAt,deleted:false});
       }catch(e){}
     }
   }
+  if(!KEY) return;   // locked while decrypting
+  /* A local change sets memory first and writes IndexedDB a moment later. Keep
+     those in-flight changes (not on disk yet, or newer than disk) so a reload
+     triggered by sync can't drop a note the user just created or edited. */
+  const keep=(mem,fresh,ids)=>mem.forEach((v,k)=>{ const f=fresh.get(k); if((!ids.has(k)&&!f)||(f&&v.updatedAt>f.updatedAt)) fresh.set(k,v); });
+  keep(topics,T,seen.t); keep(notes,N,seen.n); keep(passwords,P,seen.p);
+  topics.clear(); notes.clear(); passwords.clear();
+  T.forEach((v,k)=>topics.set(k,v)); N.forEach((v,k)=>notes.set(k,v)); P.forEach((v,k)=>passwords.set(k,v));
   if(![...topics.values()].some(t=>t.id==='general')){
     const g={id:'general',name:'General',shareCode:null,collapsed:false,createdAt:1,updatedAt:Date.now(),deleted:false};
     topics.set('general',g); await putTopicRec(g); broadcastOp({kind:'topic',rec:await topicCipherRec(g)});
@@ -925,7 +938,7 @@ function renderSidebar(){
 }
 async function toggleTopic(id){
   const t=topics.get(id); if(!t) return;
-  t.collapsed=!t.collapsed; t.updatedAt=Date.now();
+  t.collapsed=!t.collapsed; t.updatedAt=bump(t.updatedAt);
   await putTopicRec(t); broadcastOp({kind:'topic',rec:await topicCipherRec(t)});
   renderSidebar();
 }
@@ -977,7 +990,7 @@ async function saveCurrentNote(){
   const n=notes.get(curNoteId); if(!n||!KEY) return;
   n.title=$('#note-title').value;
   n.html=$('#editor').innerHTML;
-  n.updatedAt=Date.now();
+  n.updatedAt=bump(n.updatedAt);
   await putNoteRec(n);
   broadcastOp({kind:'note',rec:await noteCipherRec(n)});
   markSaved(); updateStatusbar();
@@ -991,8 +1004,9 @@ function queueSave(){
 async function deleteNote(id){
   const n=notes.get(id); if(!n) return;
   notes.delete(id);
-  await idbPut(DB,'notes',{id:n.id,topicId:n.topicId,iv:'',data:'',updatedAt:Date.now(),deleted:true});
-  broadcastOp({kind:'note',rec:{id:n.id,topicId:n.topicId,iv:'',data:'',updatedAt:Date.now(),deleted:true}});
+  const tomb={id:n.id,topicId:n.topicId,iv:'',data:'',updatedAt:bump(n.updatedAt),deleted:true};   // one timestamp: stored copy == sent copy
+  await idbPut(DB,'notes',tomb);
+  broadcastOp({kind:'note',rec:tomb});
   if(curNoteId===id) openFirstNote();
   renderSidebar(); toast('Note deleted');
 }
@@ -1000,7 +1014,7 @@ async function moveNoteTo(id,topicId){
   const n=notes.get(id); if(!n||n.topicId===topicId) return;
   const oldId=n.topicId;
   const old=topics.get(oldId);
-  n.topicId=topicId; n.updatedAt=Date.now();
+  n.topicId=topicId; n.updatedAt=bump(n.updatedAt);
   await putNoteRec(n); await broadcastOp({kind:'note',rec:await noteCipherRec(n)});
   if(old&&old.shareCode){
     const slot=padSlots.get(normCode(old.shareCode));
@@ -1021,7 +1035,7 @@ async function renameTopic(id){
   const t=topics.get(id); if(!t) return;
   const name=prompt('Rename topic:',t.name);
   if(!name||!name.trim()||name.trim()===t.name) return;
-  t.name=name.trim().slice(0,60); t.updatedAt=Date.now();
+  t.name=name.trim().slice(0,60); t.updatedAt=bump(t.updatedAt);
   await putTopicRec(t); broadcastOp({kind:'topic',rec:await topicCipherRec(t)});
   renderSidebar();
 }
@@ -1037,10 +1051,11 @@ async function deleteTopic(id){
     send({t:'op',kind:'topic',rec:{id,deleted:true,updatedAt:now}});
     stopPad(t.shareCode);
   }
-  for(const n of liveNotes(id)){ n.topicId='general'; n.updatedAt=Date.now(); await putNoteRec(n); broadcastOp({kind:'note',rec:await noteCipherRec(n)}); }
+  for(const n of liveNotes(id)){ n.topicId='general'; n.updatedAt=bump(n.updatedAt); await putNoteRec(n); broadcastOp({kind:'note',rec:await noteCipherRec(n)}); }
   topics.delete(id);
-  await idbPut(DB,'topics',{id,iv:'',data:'',collapsed:false,createdAt:t.createdAt,updatedAt:Date.now(),deleted:true});
-  broadcastOp({kind:'topic',rec:{id,iv:'',data:'',collapsed:false,createdAt:t.createdAt,updatedAt:Date.now(),deleted:true}});
+  const tomb={id,iv:'',data:'',collapsed:false,createdAt:t.createdAt,updatedAt:bump(t.updatedAt),deleted:true};
+  await idbPut(DB,'topics',tomb);
+  broadcastOp({kind:'topic',rec:tomb});
   renderSidebar(); toast('Topic deleted — notes moved to General');
 }
 
@@ -1193,7 +1208,7 @@ async function savePassword(){
   p.notes=$('#pw-notes').value.slice(0,4000);
   p.otp=($('#pw-otp').value||'').trim().slice(0,800);
   if(!p.title&&!p.url&&!p.username){ toast('Add a name, website, or username'); return; }
-  p.updatedAt=Date.now(); p.deleted=false;
+  p.updatedAt=bump(p.updatedAt); p.deleted=false;
   passwords.set(p.id,p);
   await putPasswordRec(p);
   await broadcastOp({kind:'password',rec:await passwordCipherRec(p)});
@@ -1205,7 +1220,7 @@ async function deletePassword(){
   const p=passwords.get(editingPassId); if(!p) return;
   if(!confirm('Delete this password from MavPad?')) return;
   passwords.delete(p.id);
-  const tomb={id:p.id,iv:'',data:'',updatedAt:Date.now(),deleted:true};
+  const tomb={id:p.id,iv:'',data:'',updatedAt:bump(p.updatedAt),deleted:true};
   await idbPut(DB,'passwords',tomb);
   await broadcastOp({kind:'password',rec:tomb});
   $('#pass-modal').hidden=true;
@@ -1268,7 +1283,7 @@ async function importPasswordCSV(file){
       if(item.password) existing.password=item.password;
       if(item.notes) existing.notes=item.notes;
       if(item.otp) existing.otp=item.otp;
-      existing.updatedAt=Date.now();
+      existing.updatedAt=bump(existing.updatedAt);
       await putPasswordRec(existing);
       await broadcastOp({kind:'password',rec:await passwordCipherRec(existing)});
       updated++;
@@ -1310,8 +1325,16 @@ function deviceId(){
   return d;
 }
 function myName(){ return (localStorage.getItem('mavpad.name')||'').trim(); }
-function isNewer(a,b){            // newest write wins; a delete wins a tie
+/* Append-only kinds: a record is written once and never replaced (chat keeps
+   what was said and the name it was said under). */
+const APPEND_ONLY=new Set(['chat']);
+/* A new version of a record must always carry a later time than the one it
+   replaces: two saves in the same millisecond would otherwise tie, and a tie
+   between two different versions never resolves (each side keeps its own). */
+function bump(prev){ return Math.max(Date.now(),(prev||0)+1); }
+function isNewer(a,b,kind){       // newest write wins; a delete wins a tie
   if(!b) return true;
+  if(APPEND_ONLY.has(kind)) return false;
   if(a.updatedAt!==b.updatedAt) return a.updatedAt>b.updatedAt;
   return !!a.deleted&&!b.deleted;
 }
@@ -1362,7 +1385,7 @@ async function ingestNow(recs,from){
   const applied=[];
   for(const [store,list] of Object.entries(byStore)){
     for(const rec of list){
-      if(!isNewer(rec,await idbGet(DB,store,rec.id))) continue;
+      if(!isNewer(rec,await idbGet(DB,store,rec.id),rec.kind)) continue;
       const clean=Object.assign({},rec,{del:rec.deleted?1:0}); delete clean.kind;
       await idbPut(DB,store,clean); applied.push(rec);
     }
@@ -1432,8 +1455,8 @@ async function handleLinkMsg(link,msg){
     const have=msg.have||{}, mine=[], want=[], seen=new Set();
     for(const r of await allMeta()){
       const k=r.kind+':'+r.id; seen.add(k); const h=have[k];
-      if(!h||isNewer(r,{updatedAt:h[0],deleted:!!h[1]})) mine.push(k);
-      else if(isNewer({updatedAt:h[0],deleted:!!h[1]},r)) want.push(k);
+      if(!h||isNewer(r,{updatedAt:h[0],deleted:!!h[1]},r.kind)) mine.push(k);
+      else if(isNewer({updatedAt:h[0],deleted:!!h[1]},r,r.kind)) want.push(k);
     }
     for(const k of Object.keys(have)) if(!seen.has(k)) want.push(k);
     await sendKeys(link,mine);
@@ -1460,10 +1483,31 @@ setInterval(()=>{
 
 /* --- network config (synced, encrypted): relays + roles --- */
 let NET={relays:[],roles:{},names:{},updatedAt:0};
+/* Built-in relays: a new device needs only the sync code. They are used while
+   this code's relay list is empty; adding your own relays replaces them.
+   (Tests and private setups can override them with localStorage
+   'mavpad.defaultRelays' = JSON list of {url,name,role}.) */
+const BUILTIN_RELAYS=[
+  {url:'wss://dell-umbrel.tail043052.ts.net',name:'dell',role:'main'},
+  {url:'wss://surface-umbrel.tail043052.ts.net',name:'surface',role:'backup'}
+];
+function defaultRelays(){
+  try{ const o=JSON.parse(localStorage.getItem('mavpad.defaultRelays')||'null'); if(Array.isArray(o)) return o; }catch(e){}
+  return BUILTIN_RELAYS;
+}
+function applyDefaultRelays(){
+  if(NET.relays.length) return;
+  for(const r of defaultRelays()){
+    const url=normRelayUrl(r.url); if(!url) continue;
+    NET.relays.push({url,name:r.name||url.replace(/^wss?:\/\//,'').split('.')[0]});
+    if(!NET.roles[relayEnt(url)]) NET.roles[relayEnt(url)]=r.role||'backup';
+  }
+}
 async function loadNet(){
   const r=(await idbAll(DB,'config')).find(x=>x.id==='net');
   NET={relays:[],roles:{},names:{},updatedAt:0};
   if(r&&!r.deleted){ try{ const d=await decJSON(KEY,r); NET=Object.assign(NET,d,{updatedAt:r.updatedAt}); }catch(e){} }
+  applyDefaultRelays();
 }
 async function saveNet(){
   NET.updatedAt=Math.max(Date.now(),(NET.updatedAt||0)+1);
@@ -1549,7 +1593,9 @@ function openRelay(url){
   ws.onopen=async()=>{
     clearTimeout(openTimer);
     st.status='up'; st.backoff=2000; st.err='';
-    ws.send(JSON.stringify({t:'join',room:await relayRoom()}));
+    const room=await relayRoom();
+    if(relayState.get(url)!==st||st.ws!==ws||ws.readyState!==1) return;   // closed or replaced while we waited: no zombie link
+    ws.send(JSON.stringify({t:'join',room}));
     const link={type:'relay',url,label:relayName(url),send:m=>ws.send(JSON.stringify(m)),close:()=>ws.close()};
     st.link=link; addLink(link);
   };
@@ -1796,10 +1842,10 @@ async function applyPadTopic(wire, code){
     const t=topics.get(wire.id);
     if(!t||t.shareCode!==code) return;
     topics.delete(wire.id);
-    await idbPut(DB,'topics',{id:wire.id,iv:'',data:'',collapsed:false,createdAt:t.createdAt,updatedAt:Date.now(),deleted:true});
+    await idbPut(DB,'topics',{id:wire.id,iv:'',data:'',collapsed:false,createdAt:t.createdAt,updatedAt:bump(t.updatedAt),deleted:true});
     for(const n of [...notes.values()].filter(n=>n.topicId===wire.id)){
       notes.delete(n.id);
-      await idbPut(DB,'notes',{id:n.id,topicId:n.topicId,iv:'',data:'',updatedAt:Date.now(),deleted:true});
+      await idbPut(DB,'notes',{id:n.id,topicId:n.topicId,iv:'',data:'',updatedAt:bump(n.updatedAt),deleted:true});
     }
     stopPad(code);
     await loadAll(); renderSidebar();
@@ -1876,10 +1922,10 @@ function startAllPadSync(){
 async function ensureInvite(t){
   if(t.shareCode) return t.shareCode;
   t.shareCode=normCode(genCode());
-  t.updatedAt=Date.now();
+  t.updatedAt=bump(t.updatedAt);
   await putTopicRec(t);
   for(const n of [...notes.values()].filter(n=>n.topicId===t.id&&!n.deleted)){
-    n.updatedAt=Date.now();
+    n.updatedAt=bump(n.updatedAt);
     await putNoteRec(n);
     await broadcastOp({kind:'note', rec:await noteCipherRec(n)});
   }
@@ -1904,9 +1950,9 @@ async function revokeInvite(){
   if(!confirm('Stop sharing "'+t.name+'"? Future changes will not go out. People who already opened it still have their copy.')) return;
   const code=t.shareCode;
   stopPad(code);
-  t.shareCode=null; t.updatedAt=Date.now();
+  t.shareCode=null; t.updatedAt=bump(t.updatedAt);
   for(const n of [...notes.values()].filter(n=>n.topicId===t.id&&!n.deleted)){
-    n.updatedAt=Date.now();
+    n.updatedAt=bump(n.updatedAt);
     await putNoteRec(n);
     await broadcastOp({kind:'note', rec:await noteCipherRec(n)});
   }
@@ -2186,7 +2232,7 @@ function renderNet(){
     ? 'Main relay: '+mainTxt+(act?(act.role==='main'?' — serving now.':' — not connected to this device; backup '+entLabel(act.ent)+' is serving.'):' — not reachable from this device right now.')
     : 'No main relay set yet. Add your Umbrel relays below, or set a device as main relay.';
   box.innerHTML='';
-  if(!NET.relays.length){ const p=document.createElement('p'); p.textContent='No relays added. Devices can still sync directly while both are online.'; box.appendChild(p); }
+  if(!NET.relays.length){ const p=document.createElement('p'); p.textContent='No relays. Devices still sync directly while both are online.'; box.appendChild(p); }
   for(const r of NET.relays){
     const ent=relayEnt(r.url), st=relayState.get(r.url), status=st?st.status:'off';
     const row=document.createElement('div'); row.className='relay-row';
@@ -2863,10 +2909,11 @@ async function regenCode(){
   const newCode=genCode(), newKey=await deriveKey(newCode), oldKey=KEY;
   stopSync();
   for(const store of Object.values(KIND_STORE)){
-    const recs=await idbAll(DB,store);
-    for(const r of recs){
-      if(r.deleted) continue;
+    // One record at a time, so stores of photos and file parts are never all held in memory.
+    for(const m of await idbMeta(DB,store)){
+      if(m.deleted) continue;
       try{
+        const r=await idbGet(DB,store,m.id); if(!r||r.deleted) continue;
         const p=store==='chunks'?await encBytes(newKey,await decBytes(oldKey,r)):await encJSON(newKey,await decJSON(oldKey,r));
         await idbPut(DB,store,Object.assign({},r,{iv:p.iv,data:p.data}));
       }catch(e){}

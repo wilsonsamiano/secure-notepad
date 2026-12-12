@@ -60,7 +60,19 @@ syncs to every device on the same sync code. Devices must be on the tailnet (Tai
 on the phone) to reach the relays. Chrome may ask to allow access to devices on your local
 network the first time. Allow it.
 
-## Settings
+## Public relays (browser-only sync)
+
+MavPad has the two Umbrel relays built in, so a phone or laptop needs only the sync
+code. For that to work without the Tailscale app, the relays are published with
+**Tailscale Funnel** (`PUBLIC=yes`, the installer's default). Funnel exposes only the
+relay's port, not the Umbrel dashboard. A public relay:
+
+- links to other relays only over the tailnet and only with the shared `PEER_SECRET`
+  (the installer makes one; give the other relay the same value)
+- stores at most `MAX_TOTAL_GB` (20) in all, `MAX_ROOMS` (500) sync codes, and
+  `NEW_ROOMS_PER_HOUR` (20) new sync codes, so strangers cannot fill the disk
+
+
 
 | Variable | Default | Meaning |
 |---|---|---|

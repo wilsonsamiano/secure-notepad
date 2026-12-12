@@ -32,6 +32,12 @@ const PEERS = (process.env.PEERS || '').split(',').map(s => s.trim()).filter(Boo
 const PEER_SECRET = process.env.PEER_SECRET || '';
 const MAX_REC = 16 * 1024 * 1024;          // one record (a note with pictures)
 const MAX_ROOM = 1024 * 1024 * 1024;       // 1 GB per sync code
+/* Limits for a relay that is reachable from the internet (PUBLIC=yes).
+   Anyone can reach it, so cap how much a stranger can make it store. */
+const PUBLIC = /^(1|yes|true)$/i.test(process.env.PUBLIC || '');
+const MAX_TOTAL = (+process.env.MAX_TOTAL_GB || 20) * 1024 * 1024 * 1024;   // all sync codes together
+const MAX_ROOMS = +process.env.MAX_ROOMS || 500;                            // sync codes stored here
+const NEW_ROOMS_PER_HOUR = +process.env.NEW_ROOMS_PER_HOUR || 20;          // new sync codes, all clients together
 const BATCH = 1024 * 1024;                 // send records in ~1 MB batches
 
 fs.mkdirSync(DATA, { recursive: true });
@@ -42,6 +48,18 @@ const log = (...a) => console.log(new Date().toISOString(), ...a);
    The file name carries the metadata, so start-up and digests never read
    record contents, and a change rewrites only that record (photos stay cheap). */
 const rooms = new Map(); // room -> {meta: Map(key -> {updatedAt, deleted, size, file}), bytes, clients: Set}
+let totalBytes = 0;
+const roomBirths = [];   // times new rooms were first written, for NEW_ROOMS_PER_HOUR
+const storedRooms = () => { let n = 0; for (const R of rooms.values()) if (R.meta.size) n++; return n; };
+/* May a new (empty) room store its first record? */
+function roomAllowed(R) {
+  if (R.meta.size) return true;
+  if (storedRooms() >= MAX_ROOMS) return false;
+  const now = Date.now();
+  while (roomBirths.length && roomBirths[0] < now - 3600e3) roomBirths.shift();
+  if (roomBirths.length >= NEW_ROOMS_PER_HOUR) return false;
+  return true;
+}
 const validRoom = r => typeof r === 'string' && /^[a-z0-9-]{8,80}$/.test(r);
 const keyOf = rec => rec.kind + ':' + rec.id;
 const enc = k => Buffer.from(k).toString('base64url');
@@ -50,9 +68,13 @@ function validRec(r) {
     typeof r.id === 'string' && r.id.length > 0 && r.id.length <= 120 &&
     typeof r.updatedAt === 'number' && isFinite(r.updatedAt);
 }
-/* Newest write wins; a delete wins a tie so deletions spread. */
-function newer(a, b) {
+/* Newest write wins; a delete wins a tie so deletions spread.
+   Chat is append-only: once a message id is stored it is never replaced. */
+const APPEND_ONLY = new Set(['chat']);
+const kindOf = key => key.slice(0, key.indexOf(':'));
+function newer(a, b, kind) {
   if (!b) return true;
+  if (APPEND_ONLY.has(kind)) return false;
   if (a.updatedAt !== b.updatedAt) return a.updatedAt > b.updatedAt;
   return !!a.deleted && !b.deleted;
 }
@@ -62,16 +84,15 @@ function room(r) {
   R = { meta: new Map(), bytes: 0, clients: new Set() };
   rooms.set(r, R);
   const dir = path.join(DATA, r);
-  fs.mkdirSync(dir, { recursive: true });
-  for (const f of fs.readdirSync(dir)) {
+  for (const f of fs.existsSync(dir) ? fs.readdirSync(dir) : []) {
     const m = /^([A-Za-z0-9_-]+)~(-?[0-9.e+]+)~([01])\.json$/.exec(f);
     if (!m) { if (f.endsWith('.tmp')) try { fs.unlinkSync(path.join(dir, f)); } catch (e) {} continue; }
     const key = Buffer.from(m[1], 'base64url').toString();
     const meta = { updatedAt: +m[2], deleted: m[3] === '1', size: fs.statSync(path.join(dir, f)).size, file: f };
     const cur = R.meta.get(key);
-    if (cur && !newer(meta, cur)) { try { fs.unlinkSync(path.join(dir, f)); } catch (e) {} continue; }
-    if (cur) { R.bytes -= cur.size; try { fs.unlinkSync(path.join(dir, cur.file)); } catch (e) {} }
-    R.meta.set(key, meta); R.bytes += meta.size;
+    if (cur && !newer(meta, cur, kindOf(key))) { try { fs.unlinkSync(path.join(dir, f)); } catch (e) {} continue; }
+    if (cur) { R.bytes -= cur.size; totalBytes -= cur.size; try { fs.unlinkSync(path.join(dir, cur.file)); } catch (e) {} }
+    R.meta.set(key, meta); R.bytes += meta.size; totalBytes += meta.size;
   }
   return R;
 }
@@ -97,17 +118,21 @@ function merge(r, recs) {
     const body = JSON.stringify(rec), sz = body.length;
     if (sz > MAX_REC) continue;
     const k = keyOf(rec), cur = R.meta.get(k);
-    if (!newer(rec, cur)) continue;
+    if (!newer(rec, cur, rec.kind)) continue;
     const delta = sz - (cur ? cur.size : 0);
     if (R.bytes + delta > MAX_ROOM) { log('room full', r); continue; }
+    if (delta > 0 && totalBytes + delta > MAX_TOTAL) { log('relay full (MAX_TOTAL_GB)'); continue; }
+    const fresh = !R.meta.size;
+    if (fresh && !roomAllowed(R)) { log('new room refused (MAX_ROOMS / NEW_ROOMS_PER_HOUR)'); break; }
     const file = enc(k) + '~' + rec.updatedAt + '~' + (rec.deleted ? 1 : 0) + '.json';
     const dir = path.join(DATA, r);
     try {
+      if (fresh) { fs.mkdirSync(dir, { recursive: true }); roomBirths.push(Date.now()); }
       fs.writeFileSync(path.join(dir, file + '.tmp'), body);
       fs.renameSync(path.join(dir, file + '.tmp'), path.join(dir, file));
       if (cur && cur.file !== file) fs.unlinkSync(path.join(dir, cur.file));
     } catch (e) { log('write failed', r, e.message); continue; }
-    R.meta.set(k, { updatedAt: rec.updatedAt, deleted: !!rec.deleted, size: sz, file }); R.bytes += delta;
+    R.meta.set(k, { updatedAt: rec.updatedAt, deleted: !!rec.deleted, size: sz, file }); R.bytes += delta; totalBytes += delta;
     applied.push(rec);
   }
   return applied;
@@ -123,11 +148,11 @@ function diff(r, have) {
   have = have && typeof have === 'object' ? have : {};
   for (const [k, m] of R.meta) {
     const h = have[k];
-    if (!h || newer(m, { updatedAt: h[0], deleted: !!h[1] })) mine.push(k);
+    if (!h || newer(m, { updatedAt: h[0], deleted: !!h[1] }, kindOf(k))) mine.push(k);
   }
   for (const k of Object.keys(have)) {
     const h = have[k], cur = R.meta.get(k);
-    if (Array.isArray(h) && (!cur || newer({ updatedAt: h[0], deleted: !!h[1] }, cur))) want.push(k);
+    if (Array.isArray(h) && (!cur || newer({ updatedAt: h[0], deleted: !!h[1] }, cur, kindOf(k)))) want.push(k);
   }
   return { mine, want };
 }
@@ -224,6 +249,10 @@ function wire(ws, outbound) {
     let m; try { m = JSON.parse(buf); } catch (e) { return; }
     if (!m || typeof m !== 'object') return;
     if (m.t === 'rhello') {
+      /* A relay link sees every sync code's records, so on a public relay it
+         needs PEER_SECRET, and never comes in through Tailscale Funnel. */
+      if (PUBLIC && !PEER_SECRET) return ws.close(4003, 'relay links need PEER_SECRET on a public relay');
+      if (!outbound && ws.viaFunnel) return ws.close(4003, 'relay links use the tailnet, not Funnel');
       if (PEER_SECRET && m.secret !== PEER_SECRET) return ws.close(4003, 'bad secret');
       if (!ws.isRelay) { startRelayLink(ws); if (!outbound) send(ws, { t: 'rhello', name: NAME, secret: PEER_SECRET }); }
       return;
@@ -232,7 +261,7 @@ function wire(ws, outbound) {
   });
   ws.on('close', () => {
     relayLinks.delete(ws);
-    if (ws.room) { const R = rooms.get(ws.room); if (R) R.clients.delete(ws); }
+    if (ws.room) { const R = rooms.get(ws.room); if (R) { R.clients.delete(ws); if (!R.clients.size && !R.meta.size) rooms.delete(ws.room); } }
   });
   ws.on('error', () => {});
 }
@@ -243,10 +272,10 @@ const server = http.createServer((req, res) => {
   if (req.method === 'OPTIONS') { res.writeHead(204, { 'Access-Control-Allow-Methods': 'GET', 'Access-Control-Allow-Headers': '*' }); return res.end(); }
   let clients = 0; for (const R of rooms.values()) clients += R.clients.size;
   res.writeHead(200, { 'Content-Type': 'application/json' });
-  res.end(JSON.stringify({ app: 'mavpad-relay', name: NAME, rooms: rooms.size, clients, peers: relayLinks.size, encrypted: 'ciphertext only' }));
+  res.end(JSON.stringify({ app: 'mavpad-relay', name: NAME, rooms: storedRooms(), clients, peers: relayLinks.size, public: PUBLIC, encrypted: 'ciphertext only' }));
 });
 const wss = new WebSocketServer({ server, maxPayload: 64 * 1024 * 1024 });
-wss.on('connection', ws => wire(ws, false));
+wss.on('connection', (ws, req) => { ws.viaFunnel = !!req.headers['tailscale-funnel-request']; wire(ws, false); });
 
 /* outbound links to the other relay(s); retry forever */
 function dialPeer(url) {
@@ -264,7 +293,8 @@ setInterval(() => {
 migrate();
 for (const f of fs.readdirSync(DATA, { withFileTypes: true })) if (f.isDirectory() && validRoom(f.name)) room(f.name);
 server.listen(PORT, () => {
-  log(`MavPad relay "${NAME}" on :${PORT}, data in ${DATA}, ${rooms.size} room(s)`);
+  log(`MavPad relay "${NAME}" on :${PORT}, data in ${DATA}, ${rooms.size} room(s)${PUBLIC ? ', public' : ''}`);
+  if (PUBLIC && !PEER_SECRET) log('PUBLIC=yes without PEER_SECRET: links to other relays are refused');
   PEERS.forEach(dialPeer);
 });
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => process.exit(0));

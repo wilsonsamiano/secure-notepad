@@ -6,7 +6,7 @@
 #   RELAY_NAME=umbrel-2                       name shown in the relay's status
 #   PEERS=other-umbrel.your-tailnet.ts.net    the other relay (one link is enough; set it on the backup)
 #   PUBLIC=no                                 tailnet only (Tailscale Serve) instead of public (Funnel)
-#   PEER_SECRET=...                           optional; same value on both relays
+#   PEER_SECRET=...                           same value on both relays (made for you when public)
 # Re-running it updates the relay and keeps its stored data. Options given on a
 # re-run replace the saved ones; options left out keep their saved values.
 set -euo pipefail
@@ -52,6 +52,11 @@ for p in ${PEERS//,/ }; do
   norm="${norm:+$norm,}$p"
 done
 PEERS="$norm"
+# A public relay only links to other relays that know the shared secret.
+NEWSECRET=no
+if [ "$PUBLIC" != "no" ] && [ -z "$PEER_SECRET" ]; then
+  PEER_SECRET=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n'); NEWSECRET=yes
+fi
 printf 'RELAY_NAME=%s\nPEERS=%s\nPEER_SECRET=%s\nPUBLIC=%s\n' "$NAME" "$PEERS" "$PEER_SECRET" "$PUBLIC" > .env
 MODE=funnel; [ "$PUBLIC" = "no" ] && MODE=serve
 
@@ -111,4 +116,9 @@ else
 fi
 [ "$MODE" = funnel ] && echo " The address is public (Tailscale Funnel); the relay only holds ciphertext." \
                      || echo " The address works only on your Tailscale network."
+if [ "$NEWSECRET" = yes ]; then
+  echo
+  echo " Relay link secret (made now). Give the OTHER relay the same one, by adding"
+  echo " PEER_SECRET=$PEER_SECRET right before \"bash\" when you install it there."
+fi
 echo "================================================================"
