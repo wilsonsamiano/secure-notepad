@@ -312,3 +312,23 @@ test('6. chat is append-only and keeps the name each message was sent with', asy
   await b.page.waitForTimeout(500);
   expect((await b.chat()).find(m => m.id === first.id)).toMatchObject({ name: 'Alice', text: 'first, as Alice' });
 });
+
+test('9. no name typed: a device names itself from the browser and can chat right away', async ({ browser }) => {
+  const a = await env.device(browser, { name: '' });
+  const b = await env.device(browser, { name: 'Bob' });
+  await addRelays(a, b);
+
+  const auto = await a.ev(() => deviceLabel());
+  expect(auto).toBe('Linux PC');                        // headless Chromium on Linux
+  expect(await a.ev(() => myName())).toBe(auto);
+
+  await a.sendChat('hello without typing a name');      // used to stop at a name prompt
+  await b.waitChatCount(1);
+  expect((await b.chat()).map(m => [m.name, m.text])).toEqual([[auto, 'hello without typing a name']]);
+
+  // A typed name wins; clearing it goes back to the automatic one.
+  await a.setName('Wilson');
+  expect(await a.ev(() => myName())).toBe('Wilson');
+  await a.setName('');
+  expect(await a.ev(() => myName())).toBe(auto);
+});
