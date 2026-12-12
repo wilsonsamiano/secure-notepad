@@ -505,6 +505,9 @@ input,select{font:inherit;color:var(--text)}
         <p id="net-main"></p>
         <div id="relay-list"></div>
         <div class="row"><input id="relay-url" class="txt" placeholder="umbrel.your-tailnet.ts.net" autocomplete="off" spellcheck="false"><input id="relay-name" class="txt short" placeholder="Name" maxlength="40" autocomplete="off"><button class="btn small" id="relay-add">Add relay</button></div>
+        <p id="admin-status" style="margin-top:10px"></p>
+        <div class="row" id="admin-own"><button class="btn ghost small" id="admin-become">Make this device the owner</button></div>
+        <div id="admin-list"></div>
         <p id="my-role" style="margin-top:10px"></p>
         <div class="row">
           <button class="btn ghost small" id="role-main">Set this device as main relay</button>
@@ -886,6 +889,7 @@ function lock(){
   stopSync();
   KEY=null; CODE=null; topics.clear(); notes.clear(); passwords.clear(); curNoteId=null;
   chatMsgs=[]; events=[]; exportLog=[]; NET={relays:[],roles:{},names:{},updatedAt:0};
+  ADM=null; DEVKEYS=new Map();
   albums.clear(); photos.clear(); photoCache.clear(); phAlbum=null; closeViewer();
   folders.clear(); files.clear(); flFolder=null;
   setView('notes');
@@ -1383,9 +1387,15 @@ async function ingestNow(recs,from){
   const byStore={};
   for(const r of recs){ if(!r||!r.id||!KIND_STORE[r.kind]) continue; (byStore[KIND_STORE[r.kind]]=byStore[KIND_STORE[r.kind]]||[]).push(r); }
   const applied=[];
+  if(byStore.config) byStore.config.sort((a,b)=>(b.id==='admins')-(a.id==='admins'));   // admins before the relay list
+  let adm=byStore.config?ADM:null;
   for(const [store,list] of Object.entries(byStore)){
     for(const rec of list){
       if(!isNewer(rec,await idbGet(DB,store,rec.id),rec.kind)) continue;
+      if(store==='config'){
+        if(!(await configAllowed(rec,adm))) continue;
+        if(rec.id==='admins') adm=await readAdmins(rec);
+      }
       const clean=Object.assign({},rec,{del:rec.deleted?1:0}); delete clean.kind;
       await idbPut(DB,store,clean); applied.push(rec);
     }
@@ -1508,13 +1518,140 @@ async function loadNet(){
   NET={relays:[],roles:{},names:{},updatedAt:0};
   if(r&&!r.deleted){ try{ const d=await decJSON(KEY,r); NET=Object.assign(NET,d,{updatedAt:r.updatedAt}); }catch(e){} }
   applyDefaultRelays();
+  await loadAdmins();
 }
 async function saveNet(){
+  if(!canAdmin()){
+    // Not an admin: other devices would ignore the change, so undo it here too.
+    await loadNet(); renderNet();
+    toast('Only admins can change relays and relay roles on this code');
+    return false;
+  }
   NET.updatedAt=Math.max(Date.now(),(NET.updatedAt||0)+1);
   const pack=await encJSON(KEY,{relays:NET.relays,roles:NET.roles,names:NET.names});
-  const rec={id:'net',iv:pack.iv,data:pack.data,updatedAt:NET.updatedAt,deleted:false};
+  const rec=await signRec({id:'net',iv:pack.iv,data:pack.data,updatedAt:NET.updatedAt,deleted:false});
   await idbPut(DB,'config',rec); publish([withKind('config',rec)]);
   renderNet(); connectRelays();
+  return true;
+}
+
+/* --- admins: who may change relays and relay roles ---
+   Every device has its own ECDSA P-256 signing key (private half never leaves
+   this browser's IndexedDB). The 'admins' config record lists the owner's and
+   the admins' public keys and is signed by the owner. The relay list ('net')
+   is signed by whoever saved it. Devices accept:
+     - 'admins' only if signed by the owner they already know (the first owner
+       a device sees is trusted; nobody else can replace it later);
+     - 'net' only if signed by a current admin, once an owner exists.
+   With no owner yet, anyone with the sync code can change relays (as before).
+   Each device also publishes 'dk:<deviceId>' {pub,name} so the owner can
+   pick devices to make admin. */
+let ADM=null;                       // {owner, admins:{pub:{name,dev}}, updatedAt}
+let DEVKEYS=new Map();              // deviceId -> {pub,name,at}
+let SIGN=null;                      // {priv, pub}
+const ECDSA={name:'ECDSA',namedCurve:'P-256'}, ECSIG={name:'ECDSA',hash:'SHA-256'};
+async function signKey(){
+  if(SIGN) return SIGN;
+  let r=await idbGet(DB,'meta','signkey');
+  if(!r||!r.priv||!r.pub){
+    const kp=await crypto.subtle.generateKey(ECDSA,false,['sign','verify']);
+    r={k:'signkey',priv:kp.privateKey,pub:b64(new Uint8Array(await crypto.subtle.exportKey('raw',kp.publicKey)))};
+    await idbPut(DB,'meta',r);
+  }
+  SIGN={priv:r.priv,pub:r.pub};
+  return SIGN;
+}
+const sigPayload=rec=>te.encode(['mavpad-cfg-v1',rec.id,rec.updatedAt,rec.deleted?1:0,rec.iv||'',rec.data||''].join('|'));
+async function signRec(rec){
+  const k=await signKey();
+  const sig=await crypto.subtle.sign(ECSIG,k.priv,sigPayload(rec));
+  return Object.assign(rec,{signer:k.pub,sig:b64(new Uint8Array(sig))});
+}
+const verifyKeyCache=new Map();
+async function verifyRec(rec){
+  try{
+    if(!rec||typeof rec.signer!=='string'||typeof rec.sig!=='string') return false;
+    let key=verifyKeyCache.get(rec.signer);
+    if(!key){ key=await crypto.subtle.importKey('raw',ub64(rec.signer),ECDSA,false,['verify']); verifyKeyCache.set(rec.signer,key); }
+    return await crypto.subtle.verify(ECSIG,key,ub64(rec.sig),sigPayload(rec));
+  }catch(e){ return false; }
+}
+async function readAdmins(rec){
+  if(!rec||rec.deleted) return null;
+  try{
+    const d=await decJSON(KEY,rec);
+    if(!d||typeof d.owner!=='string'||!d.admins||typeof d.admins!=='object') return null;
+    d.admins[d.owner]=d.admins[d.owner]||{name:'Owner'};
+    return {owner:d.owner,admins:d.admins,updatedAt:rec.updatedAt};
+  }catch(e){ return null; }
+}
+/* Is this incoming config record allowed to replace ours? cur = admins in force. */
+async function configAllowed(rec,cur){
+  if(rec.id==='admins'){
+    if(!(await verifyRec(rec))) return false;
+    const d=await readAdmins(rec); if(!d) return false;
+    if(cur) return rec.signer===cur.owner&&d.owner===cur.owner;
+    return rec.signer===d.owner;                     // first owner seen is trusted
+  }
+  if(rec.id==='net'){
+    if(!cur) return true;
+    return !!cur.admins[rec.signer]&&await verifyRec(rec);
+  }
+  return true;
+}
+async function loadAdmins(){
+  const recs=await idbAll(DB,'config');
+  ADM=await readAdmins(recs.find(x=>x.id==='admins'));
+  DEVKEYS=new Map();
+  for(const r of recs) if(String(r.id).startsWith('dk:')&&!r.deleted){
+    try{ const d=await decJSON(KEY,r); if(d&&typeof d.pub==='string') DEVKEYS.set(r.id.slice(3),{pub:d.pub,name:String(d.name||'').slice(0,40),at:r.updatedAt}); }catch(e){}
+  }
+  await signKey();
+  publishMyKey().catch(()=>{});
+}
+/* Let the other devices know this device's public key (and name), so the owner can make it an admin. */
+let myKeyBusy=false;
+async function publishMyKey(){
+  if(!KEY||myKeyBusy) return;
+  const k=await signKey(), cur=DEVKEYS.get(deviceId()), nm=myName()||'Unnamed device';
+  if(cur&&cur.pub===k.pub&&cur.name===nm) return;
+  myKeyBusy=true;
+  try{
+    const at=bump(cur&&cur.at), pack=await encJSON(KEY,{pub:k.pub,name:nm});
+    const rec=await signRec({id:'dk:'+deviceId(),iv:pack.iv,data:pack.data,updatedAt:at,deleted:false});
+    await idbPut(DB,'config',rec); DEVKEYS.set(deviceId(),{pub:k.pub,name:nm,at});
+    publish([withKind('config',rec)]);
+  }finally{ myKeyBusy=false; }
+}
+function isAdminKey(pub){ return !!(ADM&&pub&&ADM.admins[pub]); }
+function canAdmin(){ return !ADM||!!(SIGN&&isAdminKey(SIGN.pub)); }
+function isOwner(){ return !!(ADM&&SIGN&&ADM.owner===SIGN.pub); }
+async function saveAdmins(admins){
+  const k=await signKey();
+  const at=bump(ADM&&ADM.updatedAt);
+  const pack=await encJSON(KEY,{owner:k.pub,admins});
+  const rec=await signRec({id:'admins',iv:pack.iv,data:pack.data,updatedAt:at,deleted:false});
+  await idbPut(DB,'config',rec); publish([withKind('config',rec)]);
+  ADM=await readAdmins(rec);
+}
+async function becomeOwner(){
+  if(ADM){ toast('This code already has an owner'); return false; }
+  if(!confirm('Make this device the owner of this sync code? From then on only the owner and the admins it picks can change relays and relay roles.')) return false;
+  const k=await signKey();
+  await saveAdmins({[k.pub]:{name:myName()||'Owner',dev:deviceId()}});
+  await saveNet();                                   // re-sign the relay list with the owner's key
+  toast('This device is now the owner. Only admins can change relays.');
+  return true;
+}
+async function setAdmin(devId,on){
+  if(!isOwner()){ toast('Only the owner can add or remove admins'); return false; }
+  const dk=DEVKEYS.get(devId); if(!dk) return false;
+  if(dk.pub===ADM.owner) return false;
+  const admins=Object.assign({},ADM.admins);
+  if(on) admins[dk.pub]={name:dk.name||'Device',dev:devId}; else delete admins[dk.pub];
+  await saveAdmins(admins); renderNet();
+  toast((dk.name||'Device')+(on?' is now an admin':' is no longer an admin'));
+  return true;
 }
 function normRelayUrl(s){
   s=String(s||'').trim(); if(!s) return '';
@@ -1549,6 +1686,7 @@ function activeRelay(){
   return b?{ent:b[0],role:'backup',mainDown:!!main}:null;
 }
 async function setThisDeviceRole(role){
+  if(!canAdmin()){ toast('Only admins can change relay roles on this code'); return; }
   const me=devEnt(deviceId());
   if(role==='main'||role==='backup'){
     if(!myName()){ const n=prompt('Name this device so the team can see who holds the relay role:',''); if(n&&n.trim()) setMyName(n); }
@@ -2231,6 +2369,8 @@ function renderNet(){
   $('#net-main').textContent=mainEnt
     ? 'Main relay: '+mainTxt+(act?(act.role==='main'?' — serving now.':' — not connected to this device; backup '+entLabel(act.ent)+' is serving.'):' — not reachable from this device right now.')
     : 'No main relay set yet. Add your Umbrel relays below, or set a device as main relay.';
+  const admin=canAdmin();
+  renderAdmins(admin);
   box.innerHTML='';
   if(!NET.relays.length){ const p=document.createElement('p'); p.textContent='No relays. Devices still sync directly while both are online.'; box.appendChild(p); }
   for(const r of NET.relays){
@@ -2243,9 +2383,9 @@ function renderNet(){
     info.append(nm,sub);
     const btns=document.createElement('div'); btns.className='row';
     const mk=(label,fn,cls)=>{ const b=document.createElement('button'); b.className='btn small '+(cls||'ghost'); b.textContent=label; b.onclick=fn; btns.appendChild(b); };
-    if(roleOf(ent)!=='main') mk('Make main',async()=>{ setRoleLocal(ent,'main'); await saveNet(); });
-    if(roleOf(ent)!=='backup') mk('Make backup',async()=>{ setRoleLocal(ent,'backup'); await saveNet(); });
-    mk('Remove',async()=>{ if(!confirm('Remove relay '+(r.name||r.url)+' for every device on this code? Its stored copy stays on that server.')) return; NET.relays=NET.relays.filter(x=>x.url!==r.url); delete NET.roles[ent]; await saveNet(); },'danger');
+    if(admin&&roleOf(ent)!=='main') mk('Make main',async()=>{ setRoleLocal(ent,'main'); await saveNet(); });
+    if(admin&&roleOf(ent)!=='backup') mk('Make backup',async()=>{ setRoleLocal(ent,'backup'); await saveNet(); });
+    if(admin) mk('Remove',async()=>{ if(!confirm('Remove relay '+(r.name||r.url)+' for every device on this code? Its stored copy stays on that server.')) return; NET.relays=NET.relays.filter(x=>x.url!==r.url); delete NET.roles[ent]; await saveNet(); },'danger');
     row.append(dot,info,btns); box.appendChild(row);
   }
   const me=devEnt(deviceId());
@@ -2261,6 +2401,31 @@ function renderNet(){
   }
   if(!ents.size) dl.textContent='No other devices seen yet.';
 }
+function renderAdmins(admin){
+  for(const id of ['relay-url','relay-name','relay-add','role-main','role-backup','role-member']){ const el=$('#'+id); if(el) el.disabled=!admin; }
+  const st=$('#admin-status'), own=$('#admin-own'), list=$('#admin-list');
+  if(!st) return;
+  own.hidden=!!ADM; list.innerHTML='';
+  if(!ADM){ st.textContent='No owner yet: anyone with the sync code can change relays and relay roles. Make this device the owner to limit that to admins you pick.'; return; }
+  const me=SIGN&&SIGN.pub;
+  st.textContent=isOwner()?'This device is the owner. Only admins can change relays and relay roles.'
+    :admin?'This device is an admin. Only admins can change relays and relay roles.'
+    :'Only admins can change relays and relay roles. Ask the owner to make this device an admin.';
+  const owned=new Set();
+  const row=(label,btn)=>{ const d=document.createElement('div'); d.className='hist-row'; d.textContent=label; if(btn) d.appendChild(btn); list.appendChild(d); };
+  const button=(label,fn)=>{ const b=document.createElement('button'); b.className='btn ghost small'; b.style.marginLeft='8px'; b.textContent=label; b.onclick=fn; return b; };
+  for(const [pub,a] of Object.entries(ADM.admins)){
+    owned.add(pub);
+    const dk=a.dev&&DEVKEYS.get(a.dev);
+    const name=(dk&&dk.name)||a.name||'Device';
+    row('🛡 '+name+(pub===ADM.owner?' — owner':' — admin')+(pub===me?' (this device)':''),
+      isOwner()&&pub!==ADM.owner&&a.dev?button('Remove admin',()=>setAdmin(a.dev,false)):null);
+  }
+  if(isOwner()) for(const [dev,dk] of DEVKEYS){
+    if(owned.has(dk.pub)) continue;
+    row('👤 '+(dk.name||'Device')+(dev===deviceId()?' (this device)':''),button('Make admin',()=>setAdmin(dev,true)));
+  }
+}
 async function addRelay(){
   const url=normRelayUrl($('#relay-url').value);
   if(!url){ toast('Enter a relay address, e.g. umbrel.your-tailnet.ts.net'); return; }
@@ -2271,7 +2436,7 @@ async function addRelay(){
   const hasMain=Object.values(NET.roles).includes('main');
   NET.roles[relayEnt(url)]=hasMain?'backup':'main';
   $('#relay-url').value=''; $('#relay-name').value='';
-  await saveNet();
+  if(!(await saveNet())) return;
   toast('Relay added — every device on this code gets it');
 }
 
@@ -2779,6 +2944,7 @@ function wireEvents(){
   $('#ev-title').addEventListener('keydown',e=>{ if(e.key==='Enter') addEvent(); });
   $('#name-save').onclick=()=>{ setMyName($('#name-input').value); toast('Name saved — used on new messages and exports'); };
   $('#relay-add').onclick=addRelay;
+  $('#admin-become').onclick=becomeOwner;
   $('#relay-url').addEventListener('keydown',e=>{ if(e.key==='Enter') addRelay(); });
   $('#role-main').onclick=()=>setThisDeviceRole('main');
   $('#role-backup').onclick=()=>setThisDeviceRole('backup');
