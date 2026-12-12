@@ -495,8 +495,8 @@ input,select{font:inherit;color:var(--text)}
 
       <div class="set-section">
         <h3>👤 Your name</h3>
-        <p>Shown on your chat messages, calendar events and exports. You can change it anytime; messages and exports you already made keep the name they were made with.</p>
-        <div class="row"><input id="name-input" class="txt" placeholder="e.g. Wilson" maxlength="40" autocomplete="off"><button class="btn small" id="name-save">Save</button></div>
+        <p>Shown on your chat messages, calendar events and exports. MavPad names this device automatically (like “iPhone” or “Windows PC”), so you don’t have to type anything. Type a name here only if you want a different one; leave it empty to go back to the automatic name. Messages and exports you already made keep the name they were made with.</p>
+        <div class="row"><input id="name-input" class="txt" placeholder="Automatic" maxlength="40" autocomplete="off"><button class="btn small" id="name-save">Save</button></div>
       </div>
 
       <div class="set-section">
@@ -873,7 +873,7 @@ async function unlock(code, remember){
     if(remember) localStorage.setItem('mavpad.code',code);
     $('#lock').hidden=true; $('#app').hidden=false;
     setView('notes'); renderSidebar(); openFirstNote(); applyTheme(theme,false);
-    renderNet(); renderExportHistory(); $('#name-input').value=myName();
+    renderNet(); renderExportHistory(); fillNameInput();
     toast('Unlocked 🔓  AES-256 active');
     if(localStorage.getItem('mavpad.sync')!=='off') startSync();
   }catch(e){
@@ -1324,7 +1324,23 @@ function deviceId(){
   if(!d){ d='d'+rid(); localStorage.setItem('mavpad.deviceId',d); }
   return d;
 }
-function myName(){ return (localStorage.getItem('mavpad.name')||'').trim(); }
+/* The name this device shows: the one set in Settings, or else one worked out
+   from the browser (e.g. "iPhone", "Windows PC"), so nobody has to type a name. */
+function savedName(){ return (localStorage.getItem('mavpad.name')||'').trim(); }
+function myName(){ return savedName()||deviceLabel(); }
+function deviceLabel(){
+  const ua=navigator.userAgent||'';
+  const plat=((navigator.userAgentData&&navigator.userAgentData.platform)||navigator.platform||'');
+  const touch=(navigator.maxTouchPoints||0)>1;
+  if(/iPhone|iPod/.test(ua)) return 'iPhone';
+  if(/iPad/.test(ua)||(/Mac/.test(plat+ua)&&touch)) return 'iPad';   // iPadOS reports itself as a Mac
+  if(/Android/i.test(ua+plat)) return /Mobile/.test(ua)?'Android phone':'Android tablet';
+  if(/CrOS|Chrome OS/i.test(ua+plat)) return 'Chromebook';
+  if(/Win/i.test(plat)||/Windows/.test(ua)) return 'Windows PC';
+  if(/Mac/i.test(plat)||/Macintosh/.test(ua)) return 'Mac';
+  if(/Linux|X11/i.test(plat+ua)) return 'Linux PC';
+  return 'This device';
+}
 /* Append-only kinds: a record is written once and never replaced (chat keeps
    what was said and the name it was said under). */
 const APPEND_ONLY=new Set(['chat']);
@@ -1431,7 +1447,7 @@ function dropLink(link){
   refreshSyncStatus(); renderNet();
 }
 function sayHello(link){
-  try{ link.send({t:'dev', id:deviceId(), name:myName()||'Unnamed device', rank:myRank()}); }catch(e){}
+  try{ link.send({t:'dev', id:deviceId(), name:myName(), rank:myRank()}); }catch(e){}
 }
 let reqSeq=0;
 /* Swap digests with one link. Resolves true once the other side has answered. */
@@ -1551,13 +1567,12 @@ function activeRelay(){
 async function setThisDeviceRole(role){
   const me=devEnt(deviceId());
   if(role==='main'||role==='backup'){
-    if(!myName()){ const n=prompt('Name this device so the team can see who holds the relay role:',''); if(n&&n.trim()) setMyName(n); }
     toast('Pulling a full copy of the encrypted notes first…');
     const ok=await fullPull();
     if(!ok&&!confirm('No other device or relay answered, so this device may not have every note yet. Set the role anyway?')) return;
   }
   setRoleLocal(me,role);
-  NET.names[me]=myName()||'Unnamed device';
+  NET.names[me]=myName();
   await saveNet();
   if(role==='main') meshRestart();          // claim the hub now
   toast(role==='main'?'This device is now the main relay':role==='backup'?'This device is now a backup relay':'This device is now a member');
@@ -2003,22 +2018,17 @@ function renderViewTabs(){
 function showNotes(){ if(curView!=='notes') setView('notes'); }
 function showPasswords(){ setView('passwords'); }
 
+function fillNameInput(){ const i=$('#name-input'); if(!i) return; i.value=savedName(); i.placeholder=deviceLabel()+' (automatic)'; }
 /* ---------- display name (per device, editable; old records keep the name they were made with) ---------- */
 function setMyName(n){
   n=String(n||'').trim().slice(0,40);
   localStorage.setItem('mavpad.name',n);
   links.forEach(sayHello);
   const me=devEnt(deviceId());
-  if(KEY&&NET.roles[me]&&NET.names[me]!==n){ NET.names[me]=n||'Unnamed device'; saveNet(); }
+  if(KEY&&NET.roles[me]&&NET.names[me]!==myName()){ NET.names[me]=myName(); saveNet(); }
   renderNet(); renderChat();
 }
-function needName(){
-  if(myName()) return true;
-  const n=prompt('Your display name (shown on your messages, events and exports — you can change it in Settings):','');
-  if(!n||!n.trim()) return false;
-  setMyName(n); if($('#name-input')) $('#name-input').value=myName();
-  return true;
-}
+function needName(){ return true; }   // a name is always there now (see deviceLabel)
 
 /* ---------- generic encrypted append/edit records (chat, events, exports) ---------- */
 async function putSyncRec(kind,id,obj,updatedAt){
@@ -2147,7 +2157,7 @@ function renderExportHistory(){
 }
 async function logExport(what,count){
   const at=Date.now();
-  await putSyncRec('export','x'+at.toString(36)+rid(),{what,at,by:myName()||'Unnamed',count},at);
+  await putSyncRec('export','x'+at.toString(36)+rid(),{what,at,by:myName(),count},at);
   await loadExports(); renderExportHistory();
 }
 async function saveFile(name,text,mime){
@@ -2734,7 +2744,7 @@ function refreshCodeBox(show){
   box.dataset.show=show?'1':'';
 }
 function openSettings(){
-  refreshCodeBox(false); renderNet(); renderExportHistory(); refreshSyncStatus(); $('#name-input').value=myName();
+  refreshCodeBox(false); renderNet(); renderExportHistory(); refreshSyncStatus(); fillNameInput();
   $('#about-ver').textContent=APP.name+' '+APP.version+' (build '+APP.code+') — single file, no account, no tracking.';
   $('#modal').hidden=false;
 }
@@ -2777,7 +2787,7 @@ function wireEvents(){
   $('#cal-export').onclick=exportCalendar;
   $('#ev-add').onclick=addEvent;
   $('#ev-title').addEventListener('keydown',e=>{ if(e.key==='Enter') addEvent(); });
-  $('#name-save').onclick=()=>{ setMyName($('#name-input').value); toast('Name saved — used on new messages and exports'); };
+  $('#name-save').onclick=()=>{ setMyName($('#name-input').value); fillNameInput(); toast(savedName()?'Name saved — used on new messages and exports':'Using the automatic name: '+deviceLabel()); };
   $('#relay-add').onclick=addRelay;
   $('#relay-url').addEventListener('keydown',e=>{ if(e.key==='Enter') addRelay(); });
   $('#role-main').onclick=()=>setThisDeviceRole('main');

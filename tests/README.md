@@ -16,6 +16,7 @@ Chromium contexts, each with its own IndexedDB). Nothing leaves the machine.
 | 6 | Chat is append-only: names stay as sent after a rename, offline messages from two devices all arrive in order, and a forged edit is refused by devices and relays |
 | 7 | Built-in relays: two devices that never add a relay sync with only the sync code, including one that was offline |
 | 8 | Public relays (`PUBLIC=yes`, behind Tailscale Funnel): devices sync, relay links need the secret and are refused through Funnel, new sync codes are capped |
+| 9 | No name typed: a device names itself from the browser (e.g. "iPhone", "Windows PC") and can chat at once; a typed name wins, clearing it goes back to automatic |
 
 ## Run
 
