@@ -50,9 +50,13 @@ function validRec(r) {
     typeof r.id === 'string' && r.id.length > 0 && r.id.length <= 120 &&
     typeof r.updatedAt === 'number' && isFinite(r.updatedAt);
 }
-/* Newest write wins; a delete wins a tie so deletions spread. */
-function newer(a, b) {
+/* Newest write wins; a delete wins a tie so deletions spread.
+   Chat is append-only: once a message id is stored it is never replaced. */
+const APPEND_ONLY = new Set(['chat']);
+const kindOf = key => key.slice(0, key.indexOf(':'));
+function newer(a, b, kind) {
   if (!b) return true;
+  if (APPEND_ONLY.has(kind)) return false;
   if (a.updatedAt !== b.updatedAt) return a.updatedAt > b.updatedAt;
   return !!a.deleted && !b.deleted;
 }
@@ -69,7 +73,7 @@ function room(r) {
     const key = Buffer.from(m[1], 'base64url').toString();
     const meta = { updatedAt: +m[2], deleted: m[3] === '1', size: fs.statSync(path.join(dir, f)).size, file: f };
     const cur = R.meta.get(key);
-    if (cur && !newer(meta, cur)) { try { fs.unlinkSync(path.join(dir, f)); } catch (e) {} continue; }
+    if (cur && !newer(meta, cur, kindOf(key))) { try { fs.unlinkSync(path.join(dir, f)); } catch (e) {} continue; }
     if (cur) { R.bytes -= cur.size; try { fs.unlinkSync(path.join(dir, cur.file)); } catch (e) {} }
     R.meta.set(key, meta); R.bytes += meta.size;
   }
@@ -97,7 +101,7 @@ function merge(r, recs) {
     const body = JSON.stringify(rec), sz = body.length;
     if (sz > MAX_REC) continue;
     const k = keyOf(rec), cur = R.meta.get(k);
-    if (!newer(rec, cur)) continue;
+    if (!newer(rec, cur, rec.kind)) continue;
     const delta = sz - (cur ? cur.size : 0);
     if (R.bytes + delta > MAX_ROOM) { log('room full', r); continue; }
     const file = enc(k) + '~' + rec.updatedAt + '~' + (rec.deleted ? 1 : 0) + '.json';
@@ -123,11 +127,11 @@ function diff(r, have) {
   have = have && typeof have === 'object' ? have : {};
   for (const [k, m] of R.meta) {
     const h = have[k];
-    if (!h || newer(m, { updatedAt: h[0], deleted: !!h[1] })) mine.push(k);
+    if (!h || newer(m, { updatedAt: h[0], deleted: !!h[1] }, kindOf(k))) mine.push(k);
   }
   for (const k of Object.keys(have)) {
     const h = have[k], cur = R.meta.get(k);
-    if (Array.isArray(h) && (!cur || newer({ updatedAt: h[0], deleted: !!h[1] }, cur))) want.push(k);
+    if (Array.isArray(h) && (!cur || newer({ updatedAt: h[0], deleted: !!h[1] }, cur, kindOf(k)))) want.push(k);
   }
   return { mine, want };
 }

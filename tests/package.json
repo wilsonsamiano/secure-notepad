@@ -1,0 +1,16 @@
+{
+  "name": "mavpad-sync-tests",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Sync test matrix for MavPad: browser devices + local relays + local PeerJS server.",
+  "scripts": {
+    "pretest": "npm install --prefix ../relay --no-audit --no-fund --no-package-lock",
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.63.0",
+    "peer": "1.0.2",
+    "peerjs": "1.5.4",
+    "ws": "8.18.0"
+  }
+}
